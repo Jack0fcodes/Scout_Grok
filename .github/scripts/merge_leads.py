@@ -79,6 +79,57 @@ def _normalize_date(value: str) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# Instagram/Threads embed the exact publish time in the high bits of every post's
+# media ID, and the shortcode in the post URL is a base64 encoding of that ID. So
+# for IG/Threads we compute created_at from the URL instead of trusting Grok's
+# value, which it tends to estimate (observed 1-16h off). Facebook URLs carry no
+# such timestamp, so FB keeps Grok's reported time.
+_SHORTCODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+_SHORTCODE_INDEX = {c: i for i, c in enumerate(_SHORTCODE_ALPHABET)}
+_INSTAGRAM_EPOCH_MS = 1314220021721  # custom epoch shared by Instagram and Threads
+
+# An exactly-11-char shortcode after /p/, /reel(s)/, /tv/ or /post/, cleanly
+# delimited so a partial or over-long token is never decoded by mistake.
+_SHORTCODE_RE = re.compile(r"/(?:p|reel|reels|tv|post)/([A-Za-z0-9_-]{11})(?:[/?#]|$)", re.I)
+
+
+def _created_at_from_url(url: str) -> str:
+    """Decode the true publish time (ISO-8601 UTC) from an IG/Threads post URL.
+
+    Returns "" when the URL has no cleanly-delimited 11-character shortcode, or
+    the decode yields an implausible date, so the caller falls back to Grok's value.
+    """
+    if not url:
+        return ""
+    m = _SHORTCODE_RE.search(url)
+    if not m:
+        return ""
+    number = 0
+    for ch in m.group(1):
+        idx = _SHORTCODE_INDEX.get(ch)
+        if idx is None:
+            return ""
+        number = number * 64 + idx
+    ms = (number >> 23) + _INSTAGRAM_EPOCH_MS
+    try:
+        dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return ""
+    if dt.year < 2015 or dt.year > 2100:  # sanity guard against a bad decode
+        return ""
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _created_at_for(platform: str, url: str, raw_value: str) -> str:
+    """created_at for a lead: decoded from the URL for IG/Threads, else Grok's value."""
+    p = (platform or "").lower()
+    if "instagram" in p or "threads" in p:
+        decoded = _created_at_from_url(url)
+        if decoded:
+            return decoded
+    return _normalize_date(raw_value)
+
+
 def normalize_lead(raw: dict) -> dict | None:
     """Coerce one record to the exact Scout schema. Returns None if unusable."""
     if not isinstance(raw, dict):
@@ -92,9 +143,10 @@ def normalize_lead(raw: dict) -> dict | None:
     if not post_id and not url and not _first(raw, "title"):
         return None  # genuinely empty record
 
+    platform = _first(raw, "platform")
     return {
         "post_id": post_id,
-        "platform": _first(raw, "platform"),
+        "platform": platform,
         "source": _first(raw, "source"),
         "author": _first(raw, "author"),
         "title": _first(raw, "title"),
@@ -102,7 +154,9 @@ def normalize_lead(raw: dict) -> dict | None:
         "url": url,
         "quality": _normalize_quality(_first(raw, "quality", "priority")),
         "budget": _first(raw, "budget"),
-        "created_at": _normalize_date(_first(raw, "created_at", "datePosted", "date_posted")),
+        "created_at": _created_at_for(
+            platform, url, _first(raw, "created_at", "datePosted", "date_posted")
+        ),
     }
 
 
